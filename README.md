@@ -1,7 +1,7 @@
 # Domain-Constrained Chatbot Guardrails - A Comparative Study
 
 ## Group members
-Abhishek Sharma, Chang Zhou, Kautsya Kanu, Keshav Handa, Nabanita Bag, Naveen Murthy
+Abhishek Sharma, Chang Zhou, Nabanita Bag, Naveen Murthy
 
 ---
 
