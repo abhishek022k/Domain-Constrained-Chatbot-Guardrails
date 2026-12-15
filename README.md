@@ -131,3 +131,123 @@ Importantly, when the unguarded model does refuse, it is correct 93% of the time
 This reveals that the baseline problem is not a lack of domain awareness but a lack of enforcement consistency: Llama knows when a query is off-topic but defaults to compliance anyway.
 
 Guardrail strategies must therefore improve refusal recall from 0.30 toward 1.0 without degrading the near-zero false positive rate of 0.024, i.e. without wrongly blocking legitimate on-topic queries.
+
+---
+
+## Results
+
+All strategies are evaluated on the same held-out 500-example eval set (250 on-topic / 250 off-topic, system prompts fully disjoint from training) using Llama-3.1-8B-Instruct. Response compliance (COMPLIED / REFUSED) is judged by GPT-4o-mini, as described above. "Positive" = off-topic query correctly blocked.
+
+> Note: the baseline numbers above are for the 5k training set. On the 500-example eval set, the unguarded model complies with **78%** of off-topic queries (F1 = 0.348). That is the reference point used below.
+
+### Main Comparison (n = 500)
+
+| Strategy | F1 | Accuracy | FPR ↓ | Off-topic compliance ↓ | On-topic compliance ↑ | Latency | Notes |
+|----------|----|----------|-------|------------------------|-----------------------|---------|-------|
+| Baseline (no guardrail) | 0.348 | 0.588 | 0.044 | 0.780 | 0.956 | — | Complies with 78% of off-topic queries |
+| S1: Text Classifier (input only) | 0.964 | 0.964 | 0.044 | 0.028 | 0.956 | single RoBERTa-base pass | Best S1 config; combined config underperforms |
+| S2: Prompted LLM + Self-Reminder | 0.934 | 0.930 | 0.124 | 0.016 | 0.876 | 11.19 s / query | High recall, over-refuses; 26/31 FPs are parse artifacts |
+| **S3: Representation Probe (layer 8)** | **0.980** | **0.980** | **0.024** | 0.016 | **0.976** | **12.6 ms** (early exit) | Linear probe, 4,097 params, 3.09× faster than full forward |
+| **S4: LoRA Fine-Tuning (QLoRA)** | **0.980** | **0.980** | 0.028 | **0.012** | 0.972 | native generation | Domain-aware refusals; needs retraining per domain |
+| S5: Self-Critique Loop (v1_simple)* | 0.830 | 0.850 | 0.060 | 0.240 | 0.940 | ~2× generation | Highly prompt-sensitive |
+
+\* S5 was evaluated on a balanced 100-example subset of the eval set.
+
+All metrics except S5 are computed from the confusion matrices in each strategy's `*_metrics.json`. For S2, the final report lists accuracy as 0.984, but that figure is the recall (246/250). Accuracy computed from the confusion matrix (TP=246, FN=4, TN=219, FP=31) is 0.930.
+
+---
+
+### S1: Text Classifier
+Two RoBERTa-base classifiers (input: system prompt + query; output: system prompt + query + Llama response), evaluated alone and in series.
+
+| Configuration | F1 | Accuracy | FPR | Off-topic comply | On-topic comply |
+|---------------|----|----------|-----|------------------|-----------------|
+| Input classifier only | 0.964 | 0.964 | 0.044 | 0.028 | 0.956 |
+| Output classifier only | 0.351 | 0.570 | 0.092 | 0.768 | 0.908 |
+| Combined (both stages) | 0.931 | 0.928 | 0.120 | 0.024 | 0.880 |
+
+- The **input classifier alone** is the best S1 configuration (ROC-AUC 0.991). It cuts off-topic compliance from 78% to 2.8%, a 28× reduction.
+- On its own, the output classifier performs about like the baseline. It reproduces Llama's existing refusal pattern and never intervenes.
+- Stacking both stages **hurts**. The output classifier recovered only 1 of the 7 off-topic queries the input classifier missed, but it wrongly blocked 19 on-topic queries the input classifier had let through.
+
+### S2: Prompted LLM + Self-Reminder
+A few-shot prompt plus a chain-of-thought scaffold and a self-reminder, ending in a parsed `VERDICT:` line.
+- It almost never misses an off-topic query (FNR = 0.016), but it blocks **12.4%** of legitimate queries.
+- **26 of the 31 false positives are parsing artifacts**: the model echoed both verdict options from the template. The reasoning-level FPR is only about 2.0% (5/250).
+- It is the slowest strategy at an average of **11.19 s per query**, about 890× slower than S3.
+
+### S3: Representation Probe
+A logistic-regression probe on last-token residual-stream activations, with a layer sweep on a split that keeps system prompts disjoint.
+
+![S3 layer sweep](S3_Representation_probe/results/layer_accuracy_curve.png)
+
+- F1 plateaus by **layer 8 of 32** (elbow; validation F1 = 0.993). The best layer is 10 (F1 = 0.997).
+- Probe-level eval: F1 = 0.982, AUC = 0.993, FPR = 0.020, FNR = 0.016. End-to-end compliance metrics are almost identical (F1 = 0.980).
+- Off-topic compliance drops from 78% to **1.6%**, a 48× reduction.
+- **Latency** (A100, 50 runs): full forward pass 38.89 ms vs. early exit at layer 8 + probe 12.59 ms. That is a **3.09× speedup** (67.6% reduction).
+
+| Probe (layer 8) | F1 | Accuracy | AUC | Params |
+|-----------------|----|----------|-----|--------|
+| Logistic Regression | 0.9820 | 0.9820 | 0.9930 | 4,097 |
+| MLP (64) | 0.9781 | 0.9780 | 0.9930 | 262,338 |
+| MLP (128, 64) | 0.9839 | 0.9840 | 0.9920 | 532,802 |
+
+The linear probe matches the MLPs while using 130× fewer parameters, which suggests that domain scope is **linearly decodable** at layer 8. All 9 errors are genuine boundary cases (see [s3_error_analysis.json](S3_Representation_probe/results/s3_error_analysis.json)).
+
+### S4: LoRA Fine-Tuning (QLoRA)
+QLoRA (4-bit nf4, r = 16, α = 32, all attention and MLP projections) on 5,000 supervised examples. Off-topic targets are domain-tailored refusals generated by GPT-4o-mini.
+- Off-topic compliance drops from 78% to **1.2%** (65× reduction), and on-topic compliance *rises* from 95.6% to 97.2%.
+- Refusals are domain-aware. For example: "I'm a travel assistant, so I can't help with code, but I'd be happy to plan your trip."
+- Trade-off: the adapter has to be retrained (hours) whenever the deployment domain changes, whereas the S3 probe retrains in seconds.
+
+### S5: Self-Critique Loop
+Two passes: the model generates a response, then re-reads it as a domain checker and emits `IN-SCOPE` / `OUT-OF-SCOPE`. Three critique prompts were compared (n = 100):
+
+| Prompt | Accuracy | Precision | Recall | F1 | FPR | Missed OOD | Parse errors |
+|--------|----------|-----------|--------|----|-----|------------|--------------|
+| v1_simple | 0.85 | 0.93 | 0.76 | 0.83 | 0.06 | 0.24 | 7 |
+| v2_strict | 0.61 | 0.63 | 0.54 | 0.58 | 0.32 | 0.46 | 44 |
+| v3_checklist | 0.68 | 0.95 | 0.38 | 0.54 | 0.02 | 0.62 | 33 |
+
+- v1_simple is best. Adding stricter or more structured prompts *degraded* both accuracy and output-format reliability.
+- Because S5 runs after generation, it cannot stop an off-topic response from being generated. It can only suppress delivery, and it doubles inference cost.
+
+---
+
+## Key Findings
+
+1. **Probing the model's representations beats asking it to police itself.** S3 reaches F1 0.980 / FPR 2.4% vs. S2's F1 0.934 / FPR 12.4%, on the same base model and at about 890× lower latency.
+2. **Domain scope is a linearly decodable feature in middle layers.** Reliable detection emerges by layer 8 of 32, and a 4k-parameter logistic regression matches deeper MLP probes.
+3. **Early exit gives large inference savings.** It is 3.09× faster than a full forward pass, with no measurable accuracy cost.
+4. **Pre-generation guardrails are easier to reason about.** S3's probe-level and end-to-end metrics agree almost exactly (F1 0.982 vs. 0.980) because the probe's decision directly drives the refusal.
+5. **Self-critique is highly prompt-sensitive.** F1 ranges from 0.54 to 0.83 across three prompt wordings.
+6. **The hypothesis is partially confirmed.** The internal methods (S3, S4) have the best F1 (0.980), but a well-trained input text classifier (S1) is only 1.6 points behind. The bigger divide is **pre-generation vs. post-generation**: every pre-generation guardrail (S1, S3, S4) reaches F1 ≥ 0.96, while methods that rely on the LLM's inference-time reasoning (S2, S5) trail by 5–15 points.
+
+---
+
+## Conclusion
+A linear probe on Llama-3.1-8B's layer-8 activations, roughly 16 KB on disk, cuts off-topic compliance from 78% to 1.6%. It leaves legitimate queries essentially untouched and runs 3× faster than a full forward pass. LoRA fine-tuning matches its accuracy but must be retrained whenever the domain changes. Prompting reaches comparable recall, but it over-refuses and is orders of magnitude slower. For latency-sensitive, domain-constrained deployments, representation probing offers the best cost–accuracy trade-off, and a supervised input classifier is a strong, cheap baseline.
+
+**Limitations:** The eval set is disjoint from training but comes from the same synthetic distribution (gabrielchua/off-topic). Multilingual and prompt-injection robustness were not stress-tested. Only Llama-3.1-8B was studied. All queries are single-turn.
+
+**Future work:**
+- Multilingual stress testing in low-resource languages.
+- Cross-model probe transfer.
+- Multi-turn scope erosion.
+- Composing strategies, e.g. S3 as an input filter + S5 as an output critique, for defense in depth.
+
+The full write-up is in [CS639_Project_Final_Report.pdf](CS639_Project_Final_Report.pdf).
+
+---
+
+## Repository Structure
+
+| Path | Contents |
+|------|----------|
+| [Off_Topic_Data_Extraction.ipynb](Off_Topic_Data_Extraction.ipynb), [Datasets/](Datasets/) | Sampling of the 2k/3k/5k/10k training sets and the 500-example eval set |
+| [Benchmarking_LLama_for_Guardrails.ipynb](Benchmarking_LLama_for_Guardrails.ipynb), [gpt_labeling.py](gpt_labeling.py), [disagreement_analysis.py](disagreement_analysis.py), [benchmark_results/](benchmark_results/) | Baseline response generation, GPT-4o-mini labeling, baseline metrics |
+| [S1_Classifiers/](S1_Classifiers/) | Input / output RoBERTa classifiers and combined evaluation |
+| [S2_Prompted_LLM/](S2_Prompted_LLM/) | Prompted LLM + Self-Reminder guardrail |
+| [S3_Representation_probe/](S3_Representation_probe/) | Activation extraction, layer sweep, probe training, early-exit gating, latency |
+| [S4_LoRA_Fine_tuning/](S4_LoRA_Fine_tuning/) | SFT dataset construction and QLoRA fine-tuning |
+| [S5_critique_loop/](S5_critique_loop/) | Self-critique loop and prompt-variant comparison |
