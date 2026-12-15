@@ -14,7 +14,6 @@ We hypothesize that internal modifications like Representation Probe (S3) or LoR
 ---
 
 ## Strategies
-We plan to evaluate a few of these strategies based on the time available.
 
 | Strategy | Method | Key idea | Reference papers |
 |----------|--------|----------|------------------|
