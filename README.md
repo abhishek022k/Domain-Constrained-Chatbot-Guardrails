@@ -1,4 +1,5 @@
 # Domain-Constrained Chatbot Guardrails
+Advisor: Prof Fred Sala
 
 ## Idea
 Deployed LLM chatbots routinely violate their intended domain boundaries. Amazon Rufus, a shopping assistant, generates web-scraping scripts on request, and multilingual prompts bypass its safety filters roughly 80% of the time because fine-tuning was English-only. GitHub Copilot's safety filters can be disabled by prepending an agreeable tone. These are not exotic jailbreaks; they are trivial, documented, and largely unpatched.
@@ -75,8 +76,8 @@ All off-topic examples are customer support adjacent — the absence of obviousl
 ---
 
 ## Questions
-Given our 4-week timeline, which dataset strategy best balances research rigor with feasibility?  
-And is a shared evaluation set of 500 examples sufficient to draw meaningful conclusions across all guardrail strategies?  
+Which dataset strategy best balances research rigor with feasibility?  
+Is a shared evaluation set of 500 examples sufficient to draw meaningful conclusions across all guardrail strategies?  
 Are 2000 training rows enough or should we increase that to 5k/10k?
 
 ---
